@@ -28,7 +28,7 @@ import sys
 import threading
 import time
 import uuid
-from datetime import datetime, date
+from datetime import datetime, date, timedelta, timezone
 
 from flask import (Flask, request, redirect, url_for, render_template,
                    flash, session, jsonify, send_file, abort)
@@ -277,6 +277,11 @@ def init_db():
             body TEXT DEFAULT '',
             is_html INTEGER DEFAULT 0,
             created_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS scan_state(
+            mailbox TEXT PRIMARY KEY,             -- inbox scan cursor, one per sending mailbox
+            scanned_to TEXT,                      -- UTC receivedDateTime reached so far
+            updated_at TEXT
         );
         """)
         # Safe migrations for databases created by earlier versions.
@@ -729,67 +734,162 @@ def apply_inbox_messages(conn, campaign_id, messages):
                     result["bounced"] += 1
             continue
 
+        opt_out = any(p in subject or p in preview for p in OPT_OUT_PHRASES)
         r = recips.get(sender)
         if not r:
+            # Asked to be removed, but from a different address than the one we mailed
+            # (alias, assistant, forwarded). The quoted "To:" line still names the address
+            # on our list — suppress that one, and the address they wrote from.
+            if opt_out and sender:
+                body = (((m.get("body") or {}).get("content")) or "").lower()
+                quoted = [e for e in dict.fromkeys(extract_addresses(body)) if e in recips]
+                if 1 <= len(quoted) <= 3:
+                    for email in quoted + [sender]:
+                        cur = conn.execute(
+                            "INSERT OR IGNORE INTO suppression(email,reason,added_at) "
+                            "VALUES(?,?,?)", (email, "asked by reply", now))
+                        if cur.rowcount and email != sender:
+                            result["unsubscribed"] += 1
             continue
         if not r.get("replied_at"):
             conn.execute("UPDATE recipients SET replied_at=? WHERE id=?",
                          (received, r["id"]))
             r["replied_at"] = received
             result["replied"] += 1
-        if any(p in subject or p in preview for p in OPT_OUT_PHRASES):
+        if opt_out:
             cur = conn.execute("INSERT OR IGNORE INTO suppression(email,reason,added_at) "
                                "VALUES(?,?,?)", (sender, "asked by reply", now))
             if cur.rowcount:
                 result["unsubscribed"] += 1
     return result
 
+def _utc_z(local_iso):
+    """Portal timestamps are naive server-local time; Graph filters want UTC."""
+    return (datetime.fromisoformat(local_iso[:19]).astimezone(timezone.utc)
+            .strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+def _mailbox_of(camp):
+    return (camp["sender_email"] or SENDER_EMAIL or "").strip().lower()
+
+_scan_lock = threading.Lock()
+
+def scan_mailbox(mailbox, max_pages=40):
+    """Read a mailbox's mail forward from where the last scan stopped and apply it to every
+    campaign sent from that mailbox. Returns (ok, info, per_campaign_totals, caught_up).
+
+    The old scan asked Graph for the newest 300 messages since a campaign's launch. That
+    list spans ALL folders, and every campaign email leaves a copy in Sent Items — so a
+    "please remove me" that arrived while a campaign was still sending sat underneath
+    hundreds of sent copies and was never read (Dec 2026: people who had asked to be
+    removed kept getting emails). Now we walk oldest -> newest with a saved cursor
+    (scan_state), so nothing is skipped however much mail there is. With no cursor yet the
+    walk starts at the mailbox's first campaign, which re-reads the whole history once and
+    picks up every request the old scan missed."""
+    mailbox = (mailbox or "").strip().lower()
+    if not mailbox:
+        return False, "No mailbox to scan.", {}, True
+    if not _scan_lock.acquire(blocking=False):
+        return False, "An inbox check is already running — try again in a minute.", {}, False
+    try:
+        import requests as rq
+        with db() as conn:
+            camps = [(c["id"], _utc_z(c["launched_at"])[:19]) for c in conn.execute(
+                "SELECT id, launched_at, sender_email FROM campaigns "
+                "WHERE launched_at IS NOT NULL ORDER BY launched_at")
+                if _mailbox_of(c) == mailbox]
+            state = conn.execute("SELECT scanned_to FROM scan_state WHERE mailbox=?",
+                                 (mailbox,)).fetchone()
+        if not camps:
+            return True, "Nothing has been sent from this mailbox yet.", {}, True
+        if state and state["scanned_to"]:
+            # small overlap: re-reading a message is harmless, missing one is not
+            since = (datetime.strptime(state["scanned_to"][:19], "%Y-%m-%dT%H:%M:%S")
+                     - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        else:
+            since = camps[0][1] + "Z"
+        try:
+            token = get_graph_token()
+        except Exception as e:
+            return False, f"Auth error: {e}", {}, False
+        headers = {"Authorization": f"Bearer {token}",
+                   "Prefer": 'outlook.body-content-type="text"'}
+        url = (f"https://graph.microsoft.com/v1.0/users/{mailbox}/messages"
+               f"?$filter=receivedDateTime ge {since}"
+               "&$select=from,subject,bodyPreview,body,receivedDateTime"
+               "&$orderby=receivedDateTime asc&$top=50")
+        totals = {cid: {"replied": 0, "unsubscribed": 0, "bounced": 0} for cid, _ in camps}
+        checked, pages = 0, 0
+        while url and pages < max_pages:
+            try:
+                resp = rq.get(url, headers=headers, timeout=60)
+            except Exception as e:
+                return False, f"Network error: {e}", totals, False
+            if resp.status_code == 403:
+                return False, ("The app can send mail but can't read the inbox yet. In the "
+                               "Azure app registration, add the Microsoft Graph application "
+                               "permission Mail.Read and grant admin consent (README step 4)."
+                               ), totals, False
+            if resp.status_code == 429:
+                time.sleep(min(int(resp.headers.get("Retry-After", "30") or 30), 120))
+                return False, "Microsoft 365 is busy — the check will continue shortly.", \
+                    totals, False
+            if resp.status_code != 200:
+                return False, f"Graph error HTTP {resp.status_code}", totals, False
+            data = resp.json()
+            page = data.get("value", [])
+            url = data.get("@odata.nextLink")
+            pages += 1
+            checked += len(page)
+            # Sent Items copies of our own campaigns are in this list too — not replies.
+            msgs = [m for m in page if ((m.get("from") or {}).get("emailAddress") or {})
+                    .get("address", "").lower() != mailbox]
+            with db() as conn:
+                for cid, launched in camps:
+                    mine = [m for m in msgs
+                            if (m.get("receivedDateTime") or "9")[:19] >= launched]
+                    if mine:
+                        res = apply_inbox_messages(conn, cid, mine)
+                        for k in res:
+                            totals[cid][k] += res[k]
+                if page and page[-1].get("receivedDateTime"):
+                    conn.execute(
+                        "INSERT INTO scan_state(mailbox,scanned_to,updated_at) VALUES(?,?,?) "
+                        "ON CONFLICT(mailbox) DO UPDATE SET scanned_to=excluded.scanned_to, "
+                        "updated_at=excluded.updated_at",
+                        (mailbox, page[-1]["receivedDateTime"],
+                         datetime.now().isoformat(timespec="seconds")))
+        caught_up = not url
+        if caught_up:
+            now = datetime.now().isoformat(timespec="seconds")
+            with db() as conn:
+                conn.executemany("UPDATE campaigns SET last_scan=? WHERE id=?",
+                                 [(now, cid) for cid, _ in camps])
+        return True, f"Checked {checked} messages", totals, caught_up
+    finally:
+        _scan_lock.release()
+
 def scan_replies(campaign_id):
-    """Pull recent inbox messages from Graph and apply them. Returns (ok, info)."""
+    """"Check inbox now" for one campaign. Returns (ok, info)."""
     if DRY_RUN:
         return False, ("Dry run — the portal isn't connected to the mailbox, so there "
                        "are no replies to scan.")
     if not graph_configured():
         return False, "Microsoft 365 is not connected yet."
-    import requests as rq
     with db() as conn:
         camp = conn.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
     if not camp or not camp["launched_at"]:
         return False, "This campaign hasn't been launched yet."
-    since = camp["launched_at"][:19]
-    mailbox = camp["sender_email"] or SENDER_EMAIL  # replies land with whoever sent it
-    try:
-        token = get_graph_token()
-    except Exception as e:
-        return False, f"Auth error: {e}"
-    url = (f"https://graph.microsoft.com/v1.0/users/{mailbox}/messages"
-           f"?$filter=receivedDateTime ge {since}Z"
-           "&$select=from,subject,bodyPreview,body,receivedDateTime"
-           "&$orderby=receivedDateTime desc&$top=50")
-    messages, pages = [], 0
-    while url and pages < 6:
-        try:
-            resp = rq.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=30)
-        except Exception as e:
-            return False, f"Network error: {e}"
-        if resp.status_code == 403:
-            return False, ("The app can send mail but can't read the inbox yet. In the "
-                           "Azure app registration, add the Microsoft Graph application "
-                           "permission Mail.Read and grant admin consent (README step 4).")
-        if resp.status_code != 200:
-            return False, f"Graph error HTTP {resp.status_code}"
-        data = resp.json()
-        messages += data.get("value", [])
-        url = data.get("@odata.nextLink")
-        pages += 1
-    with db() as conn:
-        result = apply_inbox_messages(conn, campaign_id, messages)
-        conn.execute("UPDATE campaigns SET last_scan=? WHERE id=?",
-                     (datetime.now().isoformat(timespec="seconds"), campaign_id))
-    return True, (f"Checked {len(messages)} inbox messages — "
+    # replies land with whoever sent it
+    ok, info, totals, caught_up = scan_mailbox(_mailbox_of(camp), max_pages=20)
+    if not ok:
+        return False, info
+    result = totals.get(campaign_id, {"replied": 0, "unsubscribed": 0, "bounced": 0})
+    return True, (f"{info} — "
                   f"{result['replied']} new repl{'y' if result['replied']==1 else 'ies'}, "
                   f"{result['unsubscribed']} unsubscribe request(s), "
-                  f"{result['bounced']} bounce(s).")
+                  f"{result['bounced']} bounce(s)."
+                  + ("" if caught_up else " Still reading older mail — the portal keeps "
+                     "going in the background; check again in a few minutes."))
 
 # ---------------------------------------------------------------------------
 # Contact list parsing (CSV or XLSX)
@@ -938,6 +1038,9 @@ def _promote_scheduled(conn):
                      "WHERE status='scheduled' AND scheduled_at <= ?", (now, now))
 
 def _auto_scan_replies():
+    """Every REPLY_SCAN_MINUTES, read new mail in each mailbox that has sent a campaign.
+    Called on every worker pass — also mid-send and while the daily cap is hit, so someone
+    who asks to be removed today is off the list before the next batch goes out."""
     global _last_auto_scan
     if DRY_RUN or not graph_configured():
         return
@@ -945,14 +1048,19 @@ def _auto_scan_replies():
         return
     _last_auto_scan = time.time()
     with db() as conn:
-        ids = [r["id"] for r in conn.execute(
-            "SELECT id FROM campaigns WHERE launched_at IS NOT NULL "
-            "AND launched_at >= date('now','-30 days') "
-            "AND status IN ('sending','paused','completed')")]
-    for cid in ids:
-        ok, info = scan_replies(cid)
-        if not ok:
-            break  # e.g. Mail.Read not granted — try again next interval
+        mailboxes = sorted({_mailbox_of(c) for c in conn.execute(
+            "SELECT sender_email FROM campaigns WHERE launched_at IS NOT NULL")} - {""})
+    behind = False
+    for mailbox in mailboxes:
+        ok, info, totals, caught_up = scan_mailbox(mailbox)
+        found = {k: sum(t[k] for t in totals.values())
+                 for k in ("replied", "unsubscribed", "bounced")}
+        if not ok or any(found.values()):
+            print(f"[scan] {mailbox}: {info} {found}", flush=True)
+        if ok and not caught_up:
+            behind = True
+    if behind:  # still working through the backlog — carry on in ~20 s, not 15 min
+        _last_auto_scan = time.time() - REPLY_SCAN_MINUTES * 60 + 20
 
 def worker_loop():
     interval = max(60.0 / max(RATE_PER_MINUTE, 1), 0.2)
@@ -1000,9 +1108,9 @@ def worker_loop():
                                 # Link mode still checks the files exist (a dead
                                 # download link is as bad as a missing flyer).
                                 attach_cache[ckey] = [] if camp["files_as_links"] else payloads
+            _auto_scan_replies()
             if not camp:
                 _daily_maintenance()
-                _auto_scan_replies()
                 time.sleep(2)
                 continue
             if cap_hit:

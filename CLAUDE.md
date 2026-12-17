@@ -117,6 +117,13 @@ python app.py              # http://localhost:8080, password from .env
   Always open attachments via `attachment_file_path()` (falls back to
   `data/attachments/<campaign_id>/<filename>`); new rows store a
   DATA_DIR-relative path.
+- Inbox scanning is per mailbox with a saved cursor (`scan_state`), walking
+  oldest → newest (`scan_mailbox()`). Graph's `/messages` spans ALL folders,
+  including the Sent Items copy of every campaign email — the old "newest 300
+  since launch" scan lost opt-out replies under those copies (Dec 2026, people
+  who asked to be removed kept getting mail). Don't reintroduce a page cap
+  that drops messages; a budget may only pause the walk. Deleting a
+  `scan_state` row makes the next scan re-read that mailbox's whole history.
 - Exchange Online limits: ~30 msgs/min, 10k recipients/day per mailbox —
   RATE_PER_MINUTE and DAILY_SEND_CAP must stay under those.
 
