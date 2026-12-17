@@ -281,6 +281,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS scan_state(
             mailbox TEXT PRIMARY KEY,             -- inbox scan cursor, one per sending mailbox
             scanned_to TEXT,                      -- UTC receivedDateTime reached so far
+            behind INTEGER DEFAULT 0,             -- 1 = stopped mid-backlog, resume exactly here
             updated_at TEXT
         );
         """)
@@ -302,6 +303,7 @@ def init_db():
             ("campaigns",  "updated_at",   "TEXT"),
             ("campaigns",  "archived_at",  "TEXT"),
             ("attachments", "public_token", "TEXT"),
+            ("scan_state", "behind", "INTEGER DEFAULT 0"),
         ]:
             try:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
@@ -797,12 +799,17 @@ def scan_mailbox(mailbox, max_pages=40):
                 "SELECT id, launched_at, sender_email FROM campaigns "
                 "WHERE launched_at IS NOT NULL ORDER BY launched_at")
                 if _mailbox_of(c) == mailbox]
-            state = conn.execute("SELECT scanned_to FROM scan_state WHERE mailbox=?",
+            state = conn.execute("SELECT scanned_to, behind FROM scan_state WHERE mailbox=?",
                                  (mailbox,)).fetchone()
         if not camps:
             return True, "Nothing has been sent from this mailbox yet.", {}, True
-        if state and state["scanned_to"]:
-            # small overlap: re-reading a message is harmless, missing one is not
+        if state and state["scanned_to"] and state["behind"]:
+            # Mid-backlog: carry on exactly where we stopped. (Backing up here would
+            # re-read the same stretch forever when it holds more mail than one run reads.)
+            since = state["scanned_to"][:19] + "Z"
+        elif state and state["scanned_to"]:
+            # Up to date last time. Small overlap for mail that showed up late:
+            # re-reading a message is harmless, missing one is not.
             since = (datetime.strptime(state["scanned_to"][:19], "%Y-%m-%dT%H:%M:%S")
                      - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
         else:
@@ -853,10 +860,11 @@ def scan_mailbox(mailbox, max_pages=40):
                             totals[cid][k] += res[k]
                 if page and page[-1].get("receivedDateTime"):
                     conn.execute(
-                        "INSERT INTO scan_state(mailbox,scanned_to,updated_at) VALUES(?,?,?) "
+                        "INSERT INTO scan_state(mailbox,scanned_to,behind,updated_at) "
+                        "VALUES(?,?,?,?) "
                         "ON CONFLICT(mailbox) DO UPDATE SET scanned_to=excluded.scanned_to, "
-                        "updated_at=excluded.updated_at",
-                        (mailbox, page[-1]["receivedDateTime"],
+                        "behind=excluded.behind, updated_at=excluded.updated_at",
+                        (mailbox, page[-1]["receivedDateTime"], 1 if url else 0,
                          datetime.now().isoformat(timespec="seconds")))
         caught_up = not url
         if caught_up:
